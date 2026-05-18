@@ -1,0 +1,399 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  n8n automation stack - EC2 (AL2023, Docker) + RDS PostgreSQL + ALB.
+  n8n UI accessible only via ALB, restricted to VPN IP.
+  EC2 access via SSM Session Manager only - no SSH, no key pair, no port 22.
+  EIP attached at launch so UserData runs successfully on first boot.
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+
+  EnvironmentName:
+    Type: String
+    Default: orion-n8n
+    Description: Prefix applied to all resource names.
+
+  VpnIP:
+    Type: String
+    Description: >
+      Your IP in CIDR notation. Only this IP can reach the load balancer
+      and the n8n UI (e.g. 203.0.113.20/32).
+
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large]
+    Description: EC2 instance type.
+
+  # PRODUCTION NOTE: When a security-approved SSL domain is available, add
+  # an N8NBaseUrl parameter here (e.g. https://n8n.yourdomain.com) and pass
+  # it to N8N_EDITOR_BASE_URL and WEBHOOK_URL in the UserData below.
+  # This is required for Google OAuth and other HTTPS-only integrations.
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet::Id
+    Description: >
+      First public subnet for the ALB (must be in a different AZ from PublicSubnet2).
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet::Id
+    Description: >
+      Second public subnet for the ALB (must be in a different AZ from PublicSubnet1).
+
+  EC2Subnet:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet for the EC2 instance.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to deploy all resources into.
+
+  DBName:
+    Type: String
+    Default: n8ndb
+    Description: Name of the PostgreSQL database.
+
+  DBUsername:
+    Type: String
+    Default: n8nadmin
+    Description: Master username for RDS.
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    Description: Master password for RDS (min 12 chars). ASCII only - avoid @ / spaces.
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t3.small, db.t3.medium]
+    Description: RDS instance class.
+
+  RDSSubnet1:
+    Type: AWS::EC2::Subnet::Id
+    Description: First subnet for RDS (different AZ from RDSSubnet2).
+
+  RDSSubnet2:
+    Type: AWS::EC2::Subnet::Id
+    Description: Second subnet for RDS (different AZ from RDSSubnet1).
+
+# ---------------------------------------------------------------------------
+# Mappings - latest AL2023 AMI IDs per region (verified April 2026)
+# ---------------------------------------------------------------------------
+Mappings:
+  RegionAMI:
+    us-east-1:
+      AMI: ami-0c1e21d82fe9c9336
+    us-east-2:
+      AMI: ami-0cf8dce2cda56aa67
+    us-west-1:
+      AMI: ami-0e601fdf49498d31a
+    us-west-2:
+      AMI: ami-0250adf05ecc45684
+    ca-central-1:
+      AMI: ami-0e935daee3c98f0ce
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+Resources:
+
+  # ---- IAM Role for EC2 (SSM + CloudWatch) --------------------------------
+  # PRODUCTION NOTE: Add ACM read permissions here (acm:ListCertificates,
+  # acm:DescribeCertificate, acm:GetCertificate) once the EnforceMFAAndTrustedIP
+  # policy is updated to trust the EC2 EIP, or a dedicated service account
+  # is created by IT.
+  EC2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-ec2-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub ${EnvironmentName}-ec2-profile
+      Roles:
+        - !Ref EC2InstanceRole
+
+  # ---- Security Group: ALB -----------------------------------------------
+  # Only the specified IP can reach the load balancer on port 80.
+  # PRODUCTION NOTE: Uncomment the port 443 rule below when HTTPS is set up
+  # with a security-approved domain and ACM certificate.
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${EnvironmentName}-alb-sg
+      GroupDescription: ALB - inbound HTTP from VPN IP only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref VpnIP
+          Description: HTTP from VPN egress IP only
+        # PRODUCTION NOTE: Uncomment below when HTTPS domain is available
+        # - IpProtocol: tcp
+        #   FromPort: 443
+        #   ToPort: 443
+        #   CidrIp: !Ref VpnIP
+        #   Description: HTTPS from VPN egress IP only
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-alb-sg
+
+  # ---- Security Group: EC2 -----------------------------------------------
+  # Port 5678 only accepts traffic from the ALB - not directly from internet.
+  # No SSH - use SSM Session Manager instead.
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${EnvironmentName}-ec2-sg
+      GroupDescription: EC2 - n8n from ALB only no SSH
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5678
+          ToPort: 5678
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+          Description: n8n UI from ALB only - not directly from internet
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-ec2-sg
+
+  # ---- Security Group: RDS -----------------------------------------------
+  # Postgres reachable from EC2 only.
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${EnvironmentName}-rds-sg
+      GroupDescription: RDS PostgreSQL - inbound from EC2 only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref EC2SecurityGroup
+          Description: PostgreSQL from EC2 security group only
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-rds-sg
+
+  # ---- Elastic IP --------------------------------------------------------
+  # Attached at launch so the EC2 has outbound internet access during UserData.
+  # Required for Docker image pull and SSM agent registration on first boot.
+  # PRODUCTION NOTE: Replace with a NAT gateway route for a fully private EC2.
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-eip
+
+  EIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref EC2Instance
+      EIP: !Ref ElasticIP
+
+  # ---- EC2 Instance ------------------------------------------------------
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !FindInMap [RegionAMI, !Ref AWS::Region, AMI]
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId: !Ref EC2Subnet
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            DeleteOnTermination: false
+      DisableApiTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+
+          dnf update -y
+          dnf install -y docker
+          systemctl enable docker
+          systemctl start docker
+          usermod -aG docker ec2-user
+
+          systemctl enable amazon-ssm-agent
+          systemctl start amazon-ssm-agent
+
+          mkdir -p /home/ec2-user/.n8n
+          chown ec2-user:ec2-user /home/ec2-user/.n8n
+
+          docker pull n8nio/n8n
+
+          # Write n8n systemd service file using printf to avoid heredoc/YAML issues.
+          # N8N_EDITOR_BASE_URL and WEBHOOK_URL use the ALB DNS name over HTTP (POC).
+          # PRODUCTION NOTE: Replace the ALB DNS name in both env vars below with
+          # your security-approved HTTPS domain once available. Also set
+          # N8N_SECURE_COOKIE=true when switching to HTTPS.
+          printf '[Unit]\nDescription=n8n workflow automation\nAfter=docker.service\nRequires=docker.service\n\n[Service]\nRestart=always\nExecStart=/usr/bin/docker run --rm --name n8n -p 5678:5678 -e N8N_HOST=0.0.0.0 -e N8N_SECURE_COOKIE=false -e N8N_EDITOR_BASE_URL=http://${ALB.DNSName} -e WEBHOOK_URL=http://${ALB.DNSName} -e N8N_DIAGNOSTICS_ENABLED=true -e DB_TYPE=postgresdb -e DB_POSTGRESDB_HOST=${RDSInstance.Endpoint.Address} -e DB_POSTGRESDB_PORT=5432 -e DB_POSTGRESDB_DATABASE=${DBName} -e DB_POSTGRESDB_USER=${DBUsername} -e DB_POSTGRESDB_PASSWORD=${DBPassword} -e DB_POSTGRESDB_SSL_ENABLED=true -e DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false -v /home/ec2-user/.n8n:/home/node/.n8n n8nio/n8n\nExecStop=/usr/bin/docker stop n8n\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/n8n.service
+
+          systemctl daemon-reload
+          systemctl enable n8n
+          systemctl start n8n
+
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-ec2
+
+  # ---- Application Load Balancer -----------------------------------------
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${EnvironmentName}-alb
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-alb
+
+  # ---- Target Group (points to EC2 port 5678) ----------------------------
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${EnvironmentName}-tg
+      Protocol: HTTP
+      Port: 5678
+      VpcId: !Ref VpcId
+      TargetType: instance
+      Targets:
+        - Id: !Ref EC2Instance
+          Port: 5678
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: '5678'
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-tg
+
+  # ---- ALB Listener - HTTP:80 forward to target group --------------------
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  # PRODUCTION NOTE: Uncomment the HTTPS listener below when a
+  # security-approved domain and ACM certificate are available.
+  # Also uncomment the port 443 rule in ALBSecurityGroup above.
+  # ALBListenerHTTPS:
+  #   Type: AWS::ElasticLoadBalancingV2::Listener
+  #   Properties:
+  #     LoadBalancerArn: !Ref ALB
+  #     Protocol: HTTPS
+  #     Port: 443
+  #     Certificates:
+  #       - CertificateArn: YOUR_ACM_CERTIFICATE_ARN
+  #     DefaultActions:
+  #       - Type: forward
+  #         TargetGroupArn: !Ref ALBTargetGroup
+
+  # ---- RDS Subnet Group --------------------------------------------------
+  RDSSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub ${EnvironmentName}-rds-subnet-group
+      DBSubnetGroupDescription: Subnet group for n8n RDS instance
+      SubnetIds:
+        - !Ref RDSSubnet1
+        - !Ref RDSSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-rds-subnet-group
+
+  # ---- RDS PostgreSQL ----------------------------------------------------
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub ${EnvironmentName}-rds
+      DBInstanceClass: !Ref DBInstanceClass
+      Engine: postgres
+      EngineVersion: '15.17'
+      DBName: !Ref DBName
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      AllocatedStorage: 20
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      DeletionProtection: true
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      DBSubnetGroupName: !Ref RDSSubnetGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-rds
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+
+  ElasticIP:
+    Description: EC2 static public IP
+    Value: !Ref ElasticIP
+
+  N8NUrl:
+    Description: n8n UI - accessible from your whitelisted IP only
+    Value: !Sub http://${ALB.DNSName}
+
+  ALBDNSName:
+    Description: ALB DNS name - bookmark this
+    Value: !GetAtt ALB.DNSName
+
+  RDSEndpoint:
+    Description: RDS PostgreSQL endpoint
+    Value: !GetAtt RDSInstance.Endpoint.Address
+
+  SSMConnectCommand:
+    Description: Connect to EC2 without SSH via SSM
+    Value: !Sub aws ssm start-session --target ${EC2Instance}
